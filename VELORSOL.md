@@ -74,13 +74,21 @@ Code: `runtime/src/bank.rs` (`integer_inflation_rate`,
 `cargo test -p solana-runtime --lib velorsol` runs the Velorsol tests. The
 full `solana-runtime` unit suite passes with these changes.
 
+Checked on a running `solana-test-validator` built from this branch: the
+RPC inflation governor reports 5% / 1% / 15%, the treasury starts at the
+rent-exempt minimum, and each single-signature transfer adds 1,000 lamports
+to it. `solana-genesis` and the other crates' test suites have not been run.
+
 ## Not yet done
 
 - **Slot time.** Upstream ships feature gates that shorten slots to 350,
   300, 250 and 200 ms. `solana-genesis` activates every feature, so a
   Velorsol genesis must pass `--deactivate-feature` for the four
   `reduce_slot_time_to_*` gates to keep 600 ms slots, together with
-  `--ticks-per-slot 96`.
+  `--target-tick-duration 9375` (microseconds; 64 ticks of 9.375 ms).
+  Ticks per slot must stay a power of two: 96 panics in `entry/src/poh.rs`
+  in debug builds and miscounts silently in release builds. This genesis
+  recipe has not been run yet.
 - **Upstream-held feature keys.** A feature left inactive at genesis can be
   activated later by whoever holds its private key, which for upstream
   features is someone outside Velorsol. Before any public network, every
