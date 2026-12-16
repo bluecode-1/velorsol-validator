@@ -5582,7 +5582,9 @@ fn test_bank_hash_consistency() {
 
     // Set the feature set to all enabled so that we detect any inconsistencies
     // in the hash computation that may arise from feature set changes
-    let feature_set = FeatureSet::all_enabled();
+    // (Velorsol: the expected hashes below are upstream's, so leave the
+    // Velorsol-only features out.)
+    let feature_set = crate::genesis_utils::upstream_features_enabled();
     let (mut bank, _bank_forks) = Bank::new_from_genesis(
         &genesis_config,
         Arc::new(RuntimeConfig::default()),

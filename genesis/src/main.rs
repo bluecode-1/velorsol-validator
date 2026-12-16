@@ -835,6 +835,9 @@ fn main() -> Result<(), Box<dyn error::Error>> {
     } else {
         solana_runtime::genesis_utils::activate_all_features(&mut genesis_config);
     }
+    // Velorsol: fee split, inflation schedule and treasury exist from the
+    // first block.
+    solana_runtime::genesis_utils::configure_velorsol_at_genesis(&mut genesis_config);
 
     if !features_to_deactivate.is_empty() {
         solana_runtime::genesis_utils::deactivate_features(

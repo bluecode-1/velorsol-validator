@@ -255,6 +255,7 @@ pub mod builtins;
 mod check_transactions;
 pub mod entry_bytes_budget;
 mod fee_distribution;
+pub use fee_distribution::velorsol_treasury;
 mod metrics;
 pub(crate) mod partitioned_epoch_rewards;
 mod recent_blockhashes_account;
@@ -264,6 +265,12 @@ pub(crate) mod tests;
 pub const SECONDS_PER_YEAR: f64 = 365.25 * 24.0 * 60.0 * 60.0;
 const INITIAL_RATE: u64 = 80_000_000_000_000;
 const TERMINAL_RATE: u64 = 15_000_000_000_000;
+/// Velorsol: initial and terminal annual inflation (5% and 1%), scaled by
+/// `inflation::RATE_SCALE`. Used when `velorsol_inflation_schedule` is active.
+const VELORSOL_INITIAL_RATE: u64 = 50_000_000_000_000;
+const VELORSOL_TERMINAL_RATE: u64 = 10_000_000_000_000;
+/// Velorsol: yearly taper in percent. Fixed; SIMD-0550's doubling is ignored.
+const VELORSOL_TAPER_PERCENT: u32 = 15;
 
 pub const MAX_LEADER_SCHEDULE_STAKES: Epoch = 5;
 
@@ -3164,6 +3171,16 @@ impl Bank {
     pub fn integer_inflation_rate(&self) -> Option<u64> {
         let start_slot = self.inflation_start_slot_aligned_to_rewards();
         let end_slot = self.epoch_schedule().get_first_slot_in_epoch(self.epoch());
+        if self.feature_set.snapshot().velorsol_inflation_schedule {
+            return self
+                .integer_inflation_rate_between(
+                    VELORSOL_INITIAL_RATE,
+                    start_slot,
+                    end_slot,
+                    VELORSOL_TAPER_PERCENT,
+                )
+                .map(|rate| rate.max(VELORSOL_TERMINAL_RATE));
+        }
         if let Some(double_disinflation_activation_slot) = self
             .feature_set
             .activated_slot(&feature_set::double_disinflation_rate::id())
@@ -6296,6 +6313,7 @@ impl Bank {
         {
             self.apply_double_disinflation_rate();
         }
+        self.apply_velorsol_inflation_schedule();
 
         // Add built-in program accounts to the bank if they don't already exist
         self.add_builtin_program_accounts();
@@ -6308,6 +6326,23 @@ impl Bank {
         let mut inflation = *self.inflation.read().unwrap();
         inflation.initial = 0.08;
         self.inflation = Arc::new(RwLock::new(inflation));
+    }
+
+    /// Velorsol: keep the stored governor on the Velorsol schedule, whatever
+    /// upstream inflation features did to it. No-op unless
+    /// `velorsol_inflation_schedule` is active.
+    fn apply_velorsol_inflation_schedule(&mut self) {
+        if !self
+            .feature_set
+            .is_active(&feature_set::velorsol_inflation_schedule::id())
+        {
+            return;
+        }
+        let velorsol = crate::genesis_utils::velorsol_inflation();
+        if *self.inflation.read().unwrap() != velorsol {
+            // The lock is shared with parent and sibling banks, so replace it.
+            self.inflation = Arc::new(RwLock::new(velorsol));
+        }
     }
 
     /// SIMD-0550: update the stored taper. Integer rewards use an activation
@@ -6420,6 +6455,7 @@ impl Bank {
         if new_feature_activations.contains(&feature_set::double_disinflation_rate::id()) {
             self.apply_double_disinflation_rate();
         }
+        self.apply_velorsol_inflation_schedule();
 
         // Apply unconditionally: this is relatively cheap and idempotent.
         self.apply_slot_time_persistent_changes();

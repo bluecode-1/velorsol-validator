@@ -49,10 +49,36 @@ pub(super) enum ExternalCollectorType {
     Incinerator,
 }
 
+/// Velorsol: share of the base transaction fee paid to the block leader, in
+/// percent, once `velorsol_treasury_fee_share` is active.
+const VELORSOL_LEADER_PERCENT: u128 = 30;
+
+/// Velorsol: share of the base transaction fee paid to the treasury, in
+/// percent, once `velorsol_treasury_fee_share` is active. Whatever remains
+/// after the leader and treasury shares (50% plus rounding dust) is burned.
+const VELORSOL_TREASURY_PERCENT: u128 = 20;
+
+/// Velorsol: the account that accumulates the treasury share of fees.
+///
+/// The address is the program-derived address for seed `velorsol-treasury`
+/// under the system program. It lies off the ed25519 curve, so no private key
+/// can sign for it, and the system program never signs for derived addresses.
+/// Funds therefore only accumulate until a governance-controlled spending
+/// path is added by a later feature. Genesis funds the account with the
+/// rent-exempt minimum (`fund_velorsol_treasury`); a deposit that would
+/// overflow or leave the account below that minimum is burned instead.
+pub mod velorsol_treasury {
+    solana_pubkey::declare_id!("CVCKFXCc6jtRq3kZR6dXAEsmfVaKXV3ZwYX5P2fENbWx");
+
+    /// Seed the treasury address is derived from.
+    pub const SEED: &[u8] = b"velorsol-treasury";
+}
+
 #[derive(Default)]
 pub struct FeeDistribution {
     deposit: u64,
     burn: u64,
+    treasury: u64,
 }
 
 impl FeeDistribution {
@@ -90,10 +116,22 @@ impl Bank {
     pub(super) fn distribute_transaction_fee_details(&self) {
         let fee_details = self.collector_fee_details.read().unwrap();
 
-        let FeeDistribution { deposit, burn } =
-            self.calculate_reward_and_burn_fee_details(&fee_details);
+        let FeeDistribution {
+            deposit,
+            burn,
+            treasury,
+        } = self.calculate_reward_and_burn_fee_details(&fee_details);
 
-        let total_burn = self.deposit_or_burn_fee(deposit).saturating_add(burn);
+        // A treasury deposit that cannot be made is burned, like any other
+        // fee that cannot be delivered.
+        let treasury_burn = self.try_deposit_and_report(&velorsol_treasury::ID, treasury, || {
+            self.deposit_treasury_fees(treasury)
+        });
+
+        let total_burn = self
+            .deposit_or_burn_fee(deposit)
+            .saturating_add(burn)
+            .saturating_add(treasury_burn);
         self.capitalization.fetch_sub(total_burn, Relaxed);
     }
 
@@ -111,6 +149,7 @@ impl Bank {
         let FeeDistribution {
             deposit: reward,
             burn: _,
+            treasury: _,
         } = self.calculate_reward_and_burn_fee_details(&CollectorFeeDetails::from(fee_details));
         reward
     }
@@ -119,11 +158,49 @@ impl Bank {
         &self,
         fee_details: &CollectorFeeDetails,
     ) -> FeeDistribution {
+        if self.feature_set.snapshot().velorsol_treasury_fee_share {
+            return Self::velorsol_fee_distribution(fee_details);
+        }
+
         let burn = fee_details.transaction_fee * self.burn_percent() / 100;
         let deposit = fee_details
             .priority_fee
             .saturating_add(fee_details.transaction_fee.saturating_sub(burn));
-        FeeDistribution { deposit, burn }
+        FeeDistribution {
+            deposit,
+            burn,
+            treasury: 0,
+        }
+    }
+
+    /// Velorsol fee split: the leader and treasury shares of the base fee
+    /// round down and the burn takes the remainder, so no lamport is created
+    /// or lost. The priority fee goes entirely to the leader.
+    ///
+    /// Must stay identical to `FeeSplit::LAUNCH.distribute` in the
+    /// `velorsol-economics` reference crate.
+    fn velorsol_fee_distribution(fee_details: &CollectorFeeDetails) -> FeeDistribution {
+        let percent_of = |amount: u64, percent: u128| -> u64 {
+            let share = u128::from(amount)
+                .checked_mul(percent)
+                .expect("u64 * small constant fits in a u128")
+                / 100;
+            u64::try_from(share).expect("a share of a u64 fits in a u64")
+        };
+
+        let base_fee = fee_details.transaction_fee;
+        let leader = percent_of(base_fee, VELORSOL_LEADER_PERCENT);
+        let treasury = percent_of(base_fee, VELORSOL_TREASURY_PERCENT);
+        let burn = base_fee
+            .checked_sub(leader)
+            .and_then(|rest| rest.checked_sub(treasury))
+            .expect("leader and treasury shares total half of the base fee");
+
+        FeeDistribution {
+            deposit: fee_details.priority_fee.saturating_add(leader),
+            burn,
+            treasury,
+        }
     }
 
     const fn burn_percent(&self) -> u64 {
@@ -242,6 +319,35 @@ impl Bank {
                 commission_bps: None,
             },
         ));
+    }
+
+    /// Velorsol: deposits the treasury share of fees and returns the treasury's
+    /// new balance. Fails, leaving the caller to burn the fees, if the deposit
+    /// would overflow or leave the account below the rent-exempt minimum.
+    fn deposit_treasury_fees(&self, fees: u64) -> Result<u64, DepositFeeError> {
+        let mut account = self
+            .get_account_do_not_populate_read_cache(&velorsol_treasury::ID)
+            .unwrap_or_else(default_system_account);
+
+        let pre_balance = account.lamports();
+        account
+            .checked_add_lamports(fees)
+            .map_err(|_| DepositFeeError::LamportOverflow)?;
+
+        check_static_account_rent_state_transition(
+            pre_balance,
+            account.lamports(),
+            account.data().len(),
+            &self.rent_collector().rent,
+            0, // account index is only used for the error message
+            self.feature_set
+                .snapshot()
+                .relax_post_exec_min_balance_check,
+        )
+        .map_err(|_| DepositFeeError::InvalidRentPayingAccount)?;
+
+        self.store_account(&velorsol_treasury::ID, &account);
+        Ok(account.lamports())
     }
 
     // Deposits fees into a specified account and if successful, returns the new balance of that account
@@ -1043,6 +1149,233 @@ pub mod tests {
         assert_eq!(
             bank.deposit_delegator_fees(&vote_address, 1).unwrap_err(),
             DepositFeeError::InvalidVoteAccount,
+        );
+    }
+
+    // ---- Velorsol fee split -------------------------------------------------
+
+    fn velorsol_bank(treasury_lamports: u64) -> Bank {
+        let mut genesis = create_genesis_config_with_leader(0, &pubkey::new_rand(), 1_000);
+        // The test default is free rent, which would hide the rent-exempt rule.
+        genesis.genesis_config.rent = Rent::default();
+        let mut bank = Bank::new_for_tests(&genesis.genesis_config);
+        bank.activate_feature(&agave_feature_set::velorsol_treasury_fee_share::id());
+        if treasury_lamports > 0 {
+            bank.store_account(
+                &velorsol_treasury::ID,
+                &AccountSharedData::new(treasury_lamports, 0, &system_program::id()),
+            );
+        }
+        bank
+    }
+
+    #[test]
+    fn test_velorsol_treasury_address_has_no_private_key() {
+        let (derived, _bump) =
+            Pubkey::find_program_address(&[velorsol_treasury::SEED], &system_program::id());
+        assert_eq!(velorsol_treasury::ID, derived);
+        assert!(!velorsol_treasury::ID.is_on_curve());
+    }
+
+    #[test]
+    fn test_velorsol_shares_sum_to_half_of_base_fee() {
+        // Upstream burns `DEFAULT_BURN_PERCENT` (50%); Velorsol keeps that burn
+        // and divides the other half between the leader and the treasury.
+        assert_eq!(
+            VELORSOL_LEADER_PERCENT + VELORSOL_TREASURY_PERCENT,
+            100 - u128::from(solana_fee_calculator::DEFAULT_BURN_PERCENT)
+        );
+    }
+
+    // Expected values are the ones asserted in the `velorsol-economics`
+    // reference crate (`fees.rs`).
+    #[test_case(5_000, 0 => (2_500, 1_500, 1_000); "single signature transfer")]
+    #[test_case(5_000, 12_345 => (2_500, 13_845, 1_000); "priority fee goes to leader")]
+    #[test_case(7, 0 => (4, 2, 1); "rounding dust is burned")]
+    #[test_case(0, 0 => (0, 0, 0); "no fees")]
+    #[test_case(0, 9 => (0, 9, 0); "priority fee only")]
+    fn test_velorsol_fee_split(transaction_fee: u64, priority_fee: u64) -> (u64, u64, u64) {
+        let bank = velorsol_bank(0);
+        let FeeDistribution {
+            deposit,
+            burn,
+            treasury,
+        } = bank.calculate_reward_and_burn_fee_details(&CollectorFeeDetails {
+            transaction_fee,
+            priority_fee,
+        });
+        (burn, deposit, treasury)
+    }
+
+    #[test]
+    fn test_velorsol_fee_split_inactive_keeps_upstream_behavior() {
+        let genesis = create_genesis_config(0);
+        let bank = Bank::new_for_tests(&genesis.genesis_config);
+        let FeeDistribution {
+            deposit,
+            burn,
+            treasury,
+        } = bank.calculate_reward_and_burn_fee_details(&CollectorFeeDetails {
+            transaction_fee: 5_000,
+            priority_fee: 100,
+        });
+        assert_eq!((burn, deposit, treasury), (2_500, 2_600, 0));
+    }
+
+    proptest! {
+        #[test]
+        fn test_velorsol_fee_split_conserves_lamports(
+            transaction_fee in any::<u64>(),
+            priority_fee in 0..=u64::MAX / 2,
+        ) {
+            let transaction_fee = transaction_fee / 2; // keep the total within u64
+            let split = Bank::velorsol_fee_distribution(&CollectorFeeDetails {
+                transaction_fee,
+                priority_fee,
+            });
+            prop_assert_eq!(
+                u128::from(split.deposit) + u128::from(split.burn) + u128::from(split.treasury),
+                u128::from(transaction_fee) + u128::from(priority_fee)
+            );
+            prop_assert!(split.treasury <= transaction_fee / 5);
+            prop_assert!(split.burn >= transaction_fee / 2);
+        }
+    }
+
+    #[test]
+    fn test_velorsol_distribute_pays_funded_treasury() {
+        let rent_exempt_minimum = Rent::default().minimum_balance(0);
+        let mut bank = velorsol_bank(rent_exempt_minimum);
+        bank.collector_fee_details = RwLock::new(CollectorFeeDetails {
+            transaction_fee: 100,
+            priority_fee: 200,
+        });
+        let collector_id = *bank.leader_id();
+        let initial_capitalization = bank.capitalization();
+        let initial_collector_balance = bank.get_balance(&collector_id);
+
+        bank.distribute_transaction_fee_details();
+
+        assert_eq!(
+            bank.get_balance(&velorsol_treasury::ID),
+            rent_exempt_minimum + 20
+        );
+        assert_eq!(
+            bank.get_balance(&collector_id),
+            initial_collector_balance + 30 + 200
+        );
+        // Only the burned half leaves the supply.
+        assert_eq!(bank.capitalization(), initial_capitalization - 50);
+
+        let rewards = bank.rewards.read().unwrap();
+        let treasury_reward = rewards
+            .iter()
+            .find(|(pubkey, _)| pubkey == &velorsol_treasury::ID)
+            .expect("the treasury deposit is reported as a fee reward");
+        assert_eq!(treasury_reward.1.lamports, 20);
+        assert_eq!(treasury_reward.1.reward_type, RewardType::Fee);
+        assert_eq!(treasury_reward.1.post_balance, rent_exempt_minimum + 20);
+    }
+
+    #[test]
+    fn test_velorsol_genesis_setup_funds_treasury_and_activates_features() {
+        let mut genesis = create_genesis_config_with_leader(0, &pubkey::new_rand(), 1_000);
+        genesis.genesis_config.rent = Rent::default();
+        crate::genesis_utils::configure_velorsol_at_genesis(&mut genesis.genesis_config);
+        let mut bank = Bank::new_for_tests(&genesis.genesis_config);
+
+        let snapshot = bank.feature_set.snapshot();
+        assert!(snapshot.velorsol_treasury_fee_share);
+        assert!(snapshot.velorsol_inflation_schedule);
+        let rent_exempt_minimum = Rent::default().minimum_balance(0);
+        assert_eq!(
+            bank.get_balance(&velorsol_treasury::ID),
+            rent_exempt_minimum
+        );
+
+        // The very first fees reach the treasury instead of being burned.
+        bank.collector_fee_details = RwLock::new(CollectorFeeDetails {
+            transaction_fee: 5_000,
+            priority_fee: 0,
+        });
+        bank.distribute_transaction_fee_details();
+        assert_eq!(
+            bank.get_balance(&velorsol_treasury::ID),
+            rent_exempt_minimum + 1_000
+        );
+    }
+
+    #[test]
+    fn test_velorsol_distribute_burns_treasury_share_when_unfunded() {
+        // 20 lamports cannot make a new account rent exempt, so they are burned
+        // rather than creating a rent-paying account.
+        let mut bank = velorsol_bank(0);
+        bank.collector_fee_details = RwLock::new(CollectorFeeDetails {
+            transaction_fee: 100,
+            priority_fee: 200,
+        });
+        let initial_capitalization = bank.capitalization();
+
+        bank.distribute_transaction_fee_details();
+
+        assert_eq!(bank.get_balance(&velorsol_treasury::ID), 0);
+        assert_eq!(bank.capitalization(), initial_capitalization - 50 - 20);
+    }
+
+    #[test]
+    fn test_velorsol_treasury_deposit_overflow_is_rejected() {
+        let bank = velorsol_bank(u64::MAX);
+        assert_eq!(
+            bank.deposit_treasury_fees(1),
+            Err(DepositFeeError::LamportOverflow)
+        );
+    }
+
+    #[test]
+    fn test_velorsol_inflation_survives_feature_activation_and_epoch_boundary() {
+        let velorsol = crate::genesis_utils::velorsol_inflation();
+        assert_eq!(
+            (velorsol.initial, velorsol.terminal, velorsol.taper),
+            (0.05, 0.01, 0.15)
+        );
+        assert_eq!(velorsol.foundation(0.0), 0.0);
+        // Same milestones as `inflation.rs` in the reference crate.
+        assert!((velorsol.total(1.0) - 0.0425).abs() < 1e-12);
+        assert_eq!(velorsol.total(10.0), 0.01);
+
+        // The pico/full inflation features overwrite the schedule when they
+        // are newly activated. With every feature active from genesis, the
+        // Velorsol schedule must be left alone.
+        let mut genesis = create_genesis_config(0);
+        crate::genesis_utils::activate_all_features_tower(&mut genesis.genesis_config);
+        crate::genesis_utils::configure_velorsol_at_genesis(&mut genesis.genesis_config);
+        let (bank, bank_forks) =
+            Bank::new_for_tests(&genesis.genesis_config).wrap_with_bank_forks_for_tests();
+        assert_eq!(bank.inflation(), velorsol);
+        // Rewards are computed from the integer schedule, which must agree.
+        assert_eq!(
+            bank.integer_inflation_rate(),
+            Some(crate::bank::VELORSOL_INITIAL_RATE)
+        );
+
+        let next_epoch_bank =
+            crate::bank::tests::new_from_parent_next_epoch(bank, bank_forks.as_ref(), 1);
+        assert_eq!(next_epoch_bank.epoch(), 1);
+        assert_eq!(next_epoch_bank.inflation(), velorsol);
+        let rate = next_epoch_bank.integer_inflation_rate().unwrap();
+        assert!(rate < crate::bank::VELORSOL_INITIAL_RATE, "rate must taper");
+        assert!(rate > crate::bank::VELORSOL_TERMINAL_RATE);
+    }
+
+    #[test]
+    fn test_velorsol_inflation_inactive_keeps_upstream_schedule() {
+        let mut genesis = create_genesis_config(0);
+        crate::genesis_utils::activate_all_features_tower(&mut genesis.genesis_config);
+        let bank = Bank::new_for_tests(&genesis.genesis_config);
+        assert_eq!(bank.inflation().initial, 0.08);
+        assert_eq!(
+            bank.integer_inflation_rate(),
+            Some(crate::bank::INITIAL_RATE)
         );
     }
 }

@@ -995,6 +995,9 @@ impl TestValidator {
             &feature_set,
             accounts.into_iter().collect(),
         );
+        if feature_set.is_active(&agave_feature_set::velorsol_treasury_fee_share::id()) {
+            solana_runtime::genesis_utils::fund_velorsol_treasury(&mut genesis_config);
+        }
         genesis_config.epoch_schedule = config
             .epoch_schedule
             .as_ref()

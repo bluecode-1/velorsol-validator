@@ -148,7 +148,7 @@ pub fn create_genesis_config_with_default_rent(mint_lamports: u64) -> GenesisCon
         mint_lamports,
         &solana_pubkey::new_rand(), // validator_pubkey
         0,                          // validator_stake_lamports
-        &FeatureSet::all_enabled(),
+        &upstream_features_enabled(),
         Rent::default(),
     )
 }
@@ -163,7 +163,7 @@ pub fn create_genesis_config_with_vote_accounts(
         voting_keypairs,
         stakes,
         ClusterType::Development,
-        FeatureSet::all_enabled(),
+        upstream_features_enabled(),
     )
 }
 
@@ -173,7 +173,7 @@ pub fn create_genesis_config_with_tower_vote_accounts(
     voting_keypairs: &[impl Borrow<ValidatorVoteKeypairs>],
     stakes: Vec<u64>,
 ) -> GenesisConfigInfo {
-    let mut feature_set = FeatureSet::all_enabled();
+    let mut feature_set = upstream_features_enabled();
     feature_set.deactivate(&agave_feature_set::alpenglow::id());
     create_genesis_config_with_vote_accounts_and_cluster_type(
         mint_lamports,
@@ -297,7 +297,7 @@ pub fn create_genesis_config_with_tower_leader(
     validator_stake_lamports: u64,
 ) -> GenesisConfigInfo {
     let mint_keypair = Keypair::from_seed(&MINT_KEYPAIR_SEED).unwrap();
-    let mut feature_set = FeatureSet::all_enabled();
+    let mut feature_set = upstream_features_enabled();
     feature_set.deactivate(&agave_feature_set::alpenglow::id());
     create_genesis_config_with_leader_with_mint_keypair_and_feature_set(
         mint_keypair,
@@ -320,7 +320,7 @@ pub fn create_genesis_config_with_leader_with_mint_keypair(
         mint_lamports,
         validator_pubkey,
         validator_stake_lamports,
-        &FeatureSet::all_enabled(),
+        &upstream_features_enabled(),
         Rent::free(),
     )
 }
@@ -414,10 +414,69 @@ pub fn activate_all_features_tower(genesis_config: &mut GenesisConfig) {
 fn do_activate_all_features<const IS_ALPENGLOW: bool>(genesis_config: &mut GenesisConfig) {
     // Activate all features at genesis in development mode
     for feature_id in FeatureSet::default().inactive() {
+        // Velorsol features are opted into with `configure_velorsol_at_genesis`,
+        // so that upstream tests keep exercising upstream economics.
+        if velorsol_feature_ids().contains(feature_id) {
+            continue;
+        }
         if IS_ALPENGLOW || *feature_id != agave_feature_set::alpenglow::id() {
             activate_feature(genesis_config, *feature_id);
         }
     }
+}
+
+/// Every upstream feature, without the Velorsol-only ones. The test genesis
+/// helpers in this module use it so upstream tests keep upstream economics.
+pub fn upstream_features_enabled() -> FeatureSet {
+    let mut feature_set = FeatureSet::all_enabled();
+    for feature_id in velorsol_feature_ids() {
+        feature_set.deactivate(&feature_id);
+    }
+    feature_set
+}
+
+/// Features that exist only on Velorsol networks.
+pub fn velorsol_feature_ids() -> [Pubkey; 2] {
+    [
+        agave_feature_set::velorsol_treasury_fee_share::id(),
+        agave_feature_set::velorsol_inflation_schedule::id(),
+    ]
+}
+
+/// Sets up a Velorsol network at genesis: activates the Velorsol-only
+/// features and creates the treasury account. `solana-genesis` calls this for
+/// every ledger it builds.
+pub fn configure_velorsol_at_genesis(genesis_config: &mut GenesisConfig) {
+    for feature_id in velorsol_feature_ids() {
+        activate_feature(genesis_config, feature_id);
+    }
+    fund_velorsol_treasury(genesis_config);
+}
+
+/// Creates the treasury account with the rent-exempt minimum, unless genesis
+/// already provides it. Without this the treasury's share of fees is burned
+/// until a single block's share is large enough to make the account rent
+/// exempt.
+pub fn fund_velorsol_treasury(genesis_config: &mut GenesisConfig) {
+    let lamports = genesis_config.rent.minimum_balance(0).max(1);
+    genesis_config
+        .accounts
+        .entry(crate::bank::velorsol_treasury::ID)
+        .or_insert_with(|| Account::new(lamports, 0, &solana_system_interface::program::id()));
+}
+
+/// Velorsol's inflation schedule: 5% in year zero, shrinking 15% a year to a
+/// 1% floor, all paid to stakers (no foundation share).
+///
+/// Must stay identical to `InflationSchedule::LAUNCH` in the
+/// `velorsol-economics` reference crate.
+pub fn velorsol_inflation() -> solana_inflation::Inflation {
+    // `Inflation` has a private field, so start from a no-foundation preset.
+    let mut inflation = solana_inflation::Inflation::full();
+    inflation.initial = 0.05;
+    inflation.terminal = 0.01;
+    inflation.taper = 0.15;
+    inflation
 }
 
 pub fn deactivate_features(
